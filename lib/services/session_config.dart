@@ -24,6 +24,11 @@ class SessionConfig {
   final double rejectSpeechSec;
   final DateTime fetchedAt;
 
+  /// Danh sách phòng và ô điều kiện của đợt thu (WP2 bản 4.1 mục 2).
+  /// `null` khi server cũ không gửi: bản nội bộ khi đó không cho bắt đầu.
+  final List<CampaignOption>? rooms;
+  final List<CampaignOption>? cells;
+
   const SessionConfig({
     required this.minSpeechSec,
     required this.partASec,
@@ -36,7 +41,12 @@ class SessionConfig {
     required this.maxClippingRatio,
     required this.rejectSpeechSec,
     required this.fetchedAt,
+    this.rooms,
+    this.cells,
   });
+
+  bool get hasCampaignLists =>
+      (rooms?.isNotEmpty ?? false) && (cells?.isNotEmpty ?? false);
 
   /// Lời nhắc phần C xoay vòng theo danh sách cố định, mỗi ngày một lời.
   SessionPrompt promptFor(DateTime day) {
@@ -66,10 +76,50 @@ class SessionConfig {
       minSnrDb: (quality['min_snr_db'] as num).toDouble(),
       maxClippingRatio: (quality['max_clipping_ratio'] as num).toDouble(),
       rejectSpeechSec: (quality['reject_speech_sec'] as num).toDouble(),
+      rooms: CampaignOption.listFrom(_campaignList(j, 'rooms'), 'room_id'),
+      cells: CampaignOption.listFrom(_campaignList(j, 'cells'), 'cell_id'),
       fetchedAt: fetchedAt ??
           DateTime.tryParse(j['_fetched_at'] as String? ?? '') ??
           DateTime.now(),
     );
+  }
+}
+
+/// `rooms`, `cells` nằm ở gốc hoặc trong khối `campaign` (server bản 4).
+Object? _campaignList(Map<String, dynamic> j, String key) {
+  final campaign = j['campaign'];
+  if (campaign is Map<String, dynamic> && campaign[key] != null) {
+    return campaign[key];
+  }
+  return j[key];
+}
+
+/// Một lựa chọn phòng hoặc ô điều kiện lấy từ `GET /config`.
+class CampaignOption {
+  final String id;
+  final String label;
+
+  const CampaignOption({required this.id, required this.label});
+
+  /// Nhận chuỗi (`"r1"`) hoặc đối tượng (`{"room_id": "r1", "label": ...}`).
+  /// Phần tử không đọc được thì bỏ qua; danh sách thiếu hẳn thì trả `null`.
+  static List<CampaignOption>? listFrom(Object? raw, String idKey) {
+    if (raw is! List) return null;
+    final out = <CampaignOption>[];
+    for (final item in raw) {
+      if (item is String && item.isNotEmpty) {
+        out.add(CampaignOption(id: item, label: item));
+      } else if (item is Map) {
+        final id = item[idKey] ?? item['id'];
+        if (id is! String || id.isEmpty) continue;
+        final label = item['label'] ?? item['name'] ?? item['description'];
+        out.add(CampaignOption(
+          id: id,
+          label: label is String && label.isNotEmpty ? '$id · $label' : id,
+        ));
+      }
+    }
+    return out;
   }
 }
 

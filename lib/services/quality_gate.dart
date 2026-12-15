@@ -8,7 +8,7 @@ import 'session_config.dart';
 /// Nguyên tắc: **gắn cờ, không loại bỏ**. Ngưỡng chưa chốt nên đặt rộng và chỉ
 /// ghi số liệu, không chặn người dùng. Trường hợp duy nhất bị từ chối là phiên
 /// gần như im lặng toàn bộ — khi đó không có gì để đo, và phiên không tính
-/// vào lịch.
+/// vào lịch. Bản nội bộ vẫn gửi phiên đó (máy đặt xa có thể thu rất nhỏ).
 ///
 /// Không bao giờ cho thu đè lên phiên vừa thu: chỉ đề nghị thu thêm một phiên
 /// mới. Thu đè tạo ra chọn lọc theo cảm nhận của người dùng về giọng mình —
@@ -23,14 +23,7 @@ class QualityGate {
     required bool stoppedEarly,
   }) {
     final speechSec = metrics.speechSec;
-    if (speechSec < config.rejectSpeechSec) {
-      return GateResult(
-        rejected: true,
-        speechSec: speechSec,
-        belowThreshold: true,
-        flags: const [],
-      );
-    }
+    final rejected = speechSec < config.rejectSpeechSec;
 
     final flags = <String>{};
     for (final part in const ['B', 'C']) {
@@ -45,9 +38,12 @@ class QualityGate {
     if (below) flags.add(QualityFlag.belowMeasurementThreshold);
     if (!unprocessedSource) flags.add(QualityFlag.osProcessingPossible);
     if (stoppedEarly) flags.add(QualityFlag.stoppedEarly);
+    // Bản thường bỏ phiên bị từ chối nên cờ này không đi đâu; bản nội bộ
+    // giữ và gửi phiên, cờ cho server biết phiên này không tính.
+    if (rejected) flags.add(QualityFlag.rejectedSilent);
 
     return GateResult(
-      rejected: false,
+      rejected: rejected,
       speechSec: speechSec,
       belowThreshold: below,
       flags: flags.toList()..sort(),
@@ -56,7 +52,8 @@ class QualityGate {
 }
 
 class GateResult {
-  /// Phiên gần như im lặng toàn bộ: không lưu, không tính vào lịch.
+  /// Phiên gần như im lặng toàn bộ: không tính vào lịch. Bản thường xoá
+  /// phiên; bản nội bộ vẫn gửi kèm cờ `rejected_silent`.
   final bool rejected;
   final double speechSec;
   final bool belowThreshold;

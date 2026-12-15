@@ -6,22 +6,25 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:uuid/uuid.dart';
 
+import '../config.dart';
 import '../models/models.dart';
 import '../services/audio_metrics.dart';
 import '../services/auth_service.dart';
 import '../services/device_context.dart';
 import '../services/quality_gate.dart';
 import '../services/recorder_service.dart';
+import '../services/session_commit.dart';
 import '../services/session_config.dart';
 import '../services/session_metadata.dart';
 import '../services/storage_service.dart';
 import '../services/upload_queue.dart';
 import '../theme/app_theme.dart';
 import '../widgets/recording_visuals.dart';
+import 'self_report_screen.dart';
 
 /// Một phiên thu ba phần (WP2 mục 2):
 ///
-///  A. 5 giây im lặng — đo nền nhiễu;
+///  A. `part_a_sec` giây im lặng — đo nền nhiễu;
 ///  B. đọc văn bản cố định — cùng một đoạn cho mọi người, mọi phiên;
 ///  C. nói tự do theo lời nhắc của hôm nay.
 ///
@@ -30,14 +33,66 @@ import '../widgets/recording_visuals.dart';
 /// Dừng sớm thì phiên vẫn được lưu kèm cờ, không bỏ.
 ///
 /// Màn hình này không hiển thị điểm, nhãn hay mức rủi ro ở bất kỳ bước nào.
+///
+/// Bản nội bộ (WP2 bản 4.1): màn mở đầu thêm bối cảnh đợt thu, phiên im lặng
+/// vẫn được gửi, và máy cầm tay trong phiên hằng ngày hỏi tự chấm sau phiên.
 class SessionScreen extends StatefulWidget {
-  const SessionScreen({super.key});
+  /// Mặc định theo cờ build; test truyền thẳng để thử cả hai bản.
+  final bool internalCampaign;
+
+  const SessionScreen({
+    super.key,
+    this.internalCampaign = AppConfig.internalCampaign,
+  });
 
   @override
   State<SessionScreen> createState() => _SessionScreenState();
 }
 
-enum _Stage { intro, partA, partB, partCReady, partC, analyzing, saved, rejected }
+/// Nút hoàn tất phần C có bật không.
+///
+/// Bản thường: chỉ khi phần C đã đủ tiếng nói (mục 2.4).
+///
+/// Bản nội bộ: luôn bật. Nhiều máy thu cùng một lời nói và được bấm "xong"
+/// cùng lúc (bản 4.1 mục 1); máy đặt xa thu nhỏ, bộ đếm của nó có thể không
+/// bao giờ đủ. Phiên ngắn vẫn bị gắn cờ khi đo trên file.
+bool canFinishPartC({
+  required SessionConfig config,
+  required bool internalCampaign,
+  required double partCSpeechSec,
+  required double totalSpeechSec,
+}) {
+  if (internalCampaign) return true;
+  return partCSpeechSec >= config.partCMinSpeechSec &&
+      totalSpeechSec >= config.minSpeechSec;
+}
+
+/// Dòng đếm giây tiếng nói trên màn phần B và C.
+///
+/// Bản nội bộ thêm "enough" khi B + C đạt min_speech_sec: nút Finish luôn
+/// bấm được, nên người thu dựa vào dòng này để biết máy cầm tay đã đủ chưa.
+String speechCounterLabel({
+  required double speechSec,
+  required double minSpeechSec,
+  required bool internalCampaign,
+}) {
+  final base =
+      'Speaking time ${speechSec.round()} s of ${minSpeechSec.round()} s';
+  if (internalCampaign && speechSec >= minSpeechSec) return '$base · enough';
+  return base;
+}
+
+enum _Stage {
+  intro,
+  partA,
+  partB,
+  partCReady,
+  partC,
+  analyzing,
+  selfReport,
+  saved,
+  rejected,
+}
 
 class _SessionScreenState extends State<SessionScreen> {
   final _recorder = RecorderService.instance;
@@ -45,6 +100,7 @@ class _SessionScreenState extends State<SessionScreen> {
 
   _Stage _stage = _Stage.intro;
   RecordingContext _context = RecordingContext.home;
+  CaptureContext _capture = CaptureContext.release;
   SessionConfig? _config;
   bool _loadingConfig = true;
   String? _errorMessage;
@@ -69,6 +125,8 @@ class _SessionScreenState extends State<SessionScreen> {
   GateResult? _gate;
   int _sessionCount = 0;
 
+  bool get _internal => widget.internalCampaign;
+
   @override
   void initState() {
     super.initState();
@@ -87,11 +145,24 @@ class _SessionScreenState extends State<SessionScreen> {
     final results = await Future.wait([
       SessionConfigService.instance.load(),
       _storage.recordingContext(),
+      _storage.captureContext(),
     ]);
     if (!mounted) return;
+    final config = results[0] as SessionConfig?;
+    var capture = results[2] as CaptureContext;
+    // Phòng hay ô đã nhớ mà server không còn liệt kê thì bắt chọn lại.
+    bool listed(List<CampaignOption>? options, String? id) =>
+        id != null && (options?.any((o) => o.id == id) ?? false);
+    capture = CaptureContext(
+      sessionKind: capture.sessionKind,
+      deviceRole: capture.deviceRole,
+      roomId: listed(config?.rooms, capture.roomId) ? capture.roomId : null,
+      cellId: listed(config?.cells, capture.cellId) ? capture.cellId : null,
+    );
     setState(() {
-      _config = results[0] as SessionConfig?;
+      _config = config;
       _context = results[1] as RecordingContext;
+      if (_internal) _capture = capture;
       _loadingConfig = false;
     });
   }
@@ -101,8 +172,8 @@ class _SessionScreenState extends State<SessionScreen> {
   // ---------------------------------------------------------------------------
 
   Future<void> _begin() async {
-    final config = _config;
-    if (config == null || _busy) return;
+    if (!_canStart || _busy) return;
+    final config = _config!;
     setState(() {
       _busy = true;
       _errorMessage = null;
@@ -117,6 +188,7 @@ class _SessionScreenState extends State<SessionScreen> {
     }
 
     await _storage.setRecordingContext(_context);
+    if (_internal) await _storage.setCaptureContext(_capture);
     _mic = await DeviceContext.instance.pickMicSource();
     _sessionId = const Uuid().v4();
     _dir = await RecorderService.sessionDirectory(_sessionId);
@@ -242,18 +314,7 @@ class _SessionScreenState extends State<SessionScreen> {
       stoppedEarly: stoppedEarly,
     );
 
-    if (gate.rejected) {
-      // Im lặng gần như toàn bộ: từ chối phiên, không tính vào lịch.
-      await _abandon();
-      if (!mounted) return;
-      setState(() {
-        _busy = false;
-        _gate = gate;
-        _stage = _Stage.rejected;
-      });
-      return;
-    }
-
+    final endedAt = DateTime.now();
     final device = await DeviceContext.instance.info();
     final deviceId = await DeviceContext.instance.deviceId();
     final startA = _startedAt[TaskPart.a]!;
@@ -271,29 +332,60 @@ class _SessionScreenState extends State<SessionScreen> {
       metrics: metrics,
       belowThreshold: gate.belowThreshold,
       qualityFlags: gate.flags,
+      capture: _capture,
+      internalCampaign: _internal,
     );
 
-    await _storage.saveSession(LocalSession(
-      id: _sessionId,
-      recordedAt: startA,
-      speechSec: gate.speechSec,
-      minSpeechSec: config.minSpeechSec,
-      qualityFlags: gate.flags,
-    ));
-    await UploadQueue.instance.enqueue(UploadJob(
-      id: _sessionId,
-      audioPaths: {for (final e in _paths.entries) e.key.code: e.value},
-      metadataJson: jsonEncode(metadata),
-      recordedAt: startA,
-    ));
+    // Im lặng gần như toàn bộ: bản thường xoá phiên; bản nội bộ vẫn gửi kèm
+    // cờ `rejected_silent`. Cả hai đều không tính vào lịch.
+    final outcome = await commitSession(
+      gate: gate,
+      internalCampaign: _internal,
+      local: LocalSession(
+        id: _sessionId,
+        recordedAt: startA,
+        speechSec: gate.speechSec,
+        minSpeechSec: config.minSpeechSec,
+        qualityFlags: gate.flags,
+        sessionKind: _capture.sessionKind?.name,
+        deviceRole: _capture.deviceRole?.name,
+      ),
+      job: UploadJob(
+        id: _sessionId,
+        audioPaths: {for (final e in _paths.entries) e.key.code: e.value},
+        metadataJson: jsonEncode(metadata),
+        recordedAt: startA,
+      ),
+      saveLocal: _storage.saveSession,
+      enqueue: UploadQueue.instance.enqueue,
+      discard: _abandon,
+    );
+
+    if (outcome != CommitOutcome.saved) {
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _gate = gate;
+        _stage = _Stage.rejected;
+      });
+      return;
+    }
 
     final count = (await _storage.loadSessions()).length;
+    final ask = shouldAskSelfReport(
+      internalCampaign: _internal,
+      context: _capture,
+      releaseEnabled: AppConfig.selfReportInRelease,
+    );
+    // Ghi trước khi hiện màn tự chấm: app bị đóng giữa chừng thì lần mở sau
+    // (trong 60 phút) còn hỏi lại được.
+    if (ask) await _storage.setPendingSelfReport(_sessionId, endedAt);
     if (!mounted) return;
     setState(() {
       _busy = false;
       _gate = gate;
       _sessionCount = count;
-      _stage = _Stage.saved;
+      _stage = ask ? _Stage.selfReport : _Stage.saved;
     });
   }
 
@@ -318,6 +410,8 @@ class _SessionScreenState extends State<SessionScreen> {
         Navigator.of(context).pop(_stage == _Stage.saved);
         return;
       case _Stage.analyzing:
+      case _Stage.selfReport:
+        // Không có nút bỏ qua tự chấm.
         return;
       case _Stage.partA:
         await _abandon();
@@ -361,8 +455,12 @@ class _SessionScreenState extends State<SessionScreen> {
   bool get _partCEnough {
     final c = _config;
     if (c == null) return false;
-    return (_cCounter?.speechSec ?? 0) >= c.partCMinSpeechSec &&
-        _speechSoFar >= c.minSpeechSec;
+    return canFinishPartC(
+      config: c,
+      internalCampaign: _internal,
+      partCSpeechSec: _cCounter?.speechSec ?? 0,
+      totalSpeechSec: _speechSoFar,
+    );
   }
 
   bool get _liveNoisy {
@@ -393,7 +491,8 @@ class _SessionScreenState extends State<SessionScreen> {
                   _banner(_errorMessage!),
                   const SizedBox(height: 12),
                 ],
-                _actions(),
+                // Màn tự chấm có nút gửi riêng.
+                if (_stage != _Stage.selfReport) _actions(),
               ],
             ),
           ),
@@ -412,14 +511,18 @@ class _SessionScreenState extends State<SessionScreen> {
     return Row(
       children: [
         IconButton(
-          onPressed: _stage == _Stage.analyzing ? null : _onClose,
+          onPressed: _stage == _Stage.analyzing || _stage == _Stage.selfReport
+              ? null
+              : _onClose,
           icon: const Icon(Icons.close, size: 20),
         ),
         const SizedBox(width: 4),
         Expanded(
           child: Row(
             children: List.generate(3, (i) {
-              final done = step > i || _stage == _Stage.saved;
+              final done = step > i ||
+                  _stage == _Stage.saved ||
+                  _stage == _Stage.selfReport;
               final active = step == i;
               return Expanded(
                 child: Container(
@@ -450,6 +553,12 @@ class _SessionScreenState extends State<SessionScreen> {
       _Stage.partB => _partB(),
       _Stage.partCReady || _Stage.partC => _partC(),
       _Stage.analyzing => const Center(child: CircularProgressIndicator()),
+      _Stage.selfReport => SelfReportForm(
+          sessionId: _sessionId,
+          onSubmitted: () {
+            if (mounted) setState(() => _stage = _Stage.saved);
+          },
+        ),
       _Stage.saved => _saved(),
       _Stage.rejected => _rejected(),
     };
@@ -467,7 +576,7 @@ class _SessionScreenState extends State<SessionScreen> {
           style: TextStyle(fontSize: 13, height: 1.5, color: muted),
         ),
         const SizedBox(height: 20),
-        _stepRow(Icons.volume_off_outlined, '1. Five seconds of quiet',
+        _stepRow(Icons.volume_off_outlined, '1. ${_quietLabel()}',
             'We measure the background sound of the room.'),
         _stepRow(Icons.menu_book_outlined, '2. Read a short passage',
             'The same passage every time, at your normal pace.'),
@@ -487,6 +596,7 @@ class _SessionScreenState extends State<SessionScreen> {
                   ))
               .toList(),
         ),
+        if (_internal) ..._campaignPicker(),
         if (!_loadingConfig && _config == null) ...[
           const SizedBox(height: 20),
           _banner('The session setup could not be downloaded. '
@@ -494,6 +604,90 @@ class _SessionScreenState extends State<SessionScreen> {
         ],
       ],
     );
+  }
+
+  /// "10 seconds of quiet": số giây lấy từ `part_a_sec` của server (mọi bản).
+  String _quietLabel() {
+    final c = _config;
+    if (c == null) return 'A few seconds of quiet';
+    final n = c.partASec.round();
+    final word = n == 1 ? 'second' : 'seconds';
+    return '$n $word of quiet';
+  }
+
+  /// Bản nội bộ: đủ bốn trường bối cảnh và server có danh sách phòng, ô.
+  bool get _canStart {
+    final c = _config;
+    if (_loadingConfig || c == null) return false;
+    if (!_internal) return true;
+    return c.hasCampaignLists && _capture.isComplete;
+  }
+
+  /// Bối cảnh thu của đợt thu nội bộ (WP2 bản 4.1 mục 2). Chỉ chọn từ danh
+  /// sách, không cho gõ tay.
+  List<Widget> _campaignPicker() {
+    final muted = Theme.of(context).colorScheme.onSurfaceVariant;
+    final c = _config;
+    Widget label(String text) => Padding(
+          padding: const EdgeInsets.only(top: 18, bottom: 8),
+          child: Text(text, style: TextStyle(fontSize: 13, color: muted)),
+        );
+    Widget chips<T>(List<T> values, T? selected, String Function(T) text,
+            String Function(T) key, void Function(T) pick) =>
+        Wrap(
+          spacing: 8,
+          runSpacing: 4,
+          children: values
+              .map((v) => ChoiceChip(
+                    key: ValueKey(key(v)),
+                    label: Text(text(v)),
+                    selected: selected == v,
+                    onSelected: (_) => setState(() => pick(v)),
+                  ))
+              .toList(),
+        );
+
+    final widgets = <Widget>[
+      label('Session type'),
+      chips<SessionKind>(
+          SessionKind.values,
+          _capture.sessionKind,
+          (k) => k.label,
+          (k) => 'kind_${k.name}',
+          (k) => _capture = _capture.copyWith(sessionKind: k)),
+      label('Phone position'),
+      chips<DeviceRole>(
+          DeviceRole.values,
+          _capture.deviceRole,
+          (r) => r.label,
+          (r) => 'role_${r.name}',
+          (r) => _capture = _capture.copyWith(deviceRole: r)),
+    ];
+    if (_loadingConfig || c == null) return widgets;
+    if (!c.hasCampaignLists) {
+      return [
+        ...widgets,
+        const SizedBox(height: 18),
+        _banner('Campaign config missing'),
+      ];
+    }
+    return [
+      ...widgets,
+      label('Room'),
+      chips<String>(
+          c.rooms!.map((o) => o.id).toList(),
+          _capture.roomId,
+          (id) => c.rooms!.firstWhere((o) => o.id == id).label,
+          (id) => 'room_$id',
+          (id) => _capture = _capture.copyWith(roomId: id)),
+      label('Condition'),
+      chips<String>(
+          c.cells!.map((o) => o.id).toList(),
+          _capture.cellId,
+          (id) => c.cells!.firstWhere((o) => o.id == id).label,
+          (id) => 'cell_$id',
+          (id) => _capture = _capture.copyWith(cellId: id)),
+    ];
   }
 
   Widget _stepRow(IconData icon, String title, String body) {
@@ -565,7 +759,8 @@ class _SessionScreenState extends State<SessionScreen> {
             color: Theme.of(context).colorScheme.surfaceContainerHighest,
             borderRadius: BorderRadius.circular(AppRadius.structuredCard),
           ),
-          child: Text(c.text, style: const TextStyle(fontSize: 18, height: 1.6)),
+          child:
+              Text(c.text, style: const TextStyle(fontSize: 18, height: 1.6)),
         ),
         const SizedBox(height: 18),
         _liveStatus(),
@@ -643,8 +838,18 @@ class _SessionScreenState extends State<SessionScreen> {
         ),
         const SizedBox(height: 6),
         Text(
-          'Speaking time ${_speechSoFar.round()} s of ${c.minSpeechSec.round()} s',
-          style: TextStyle(fontSize: 12, color: muted),
+          speechCounterLabel(
+            speechSec: _speechSoFar,
+            minSpeechSec: c.minSpeechSec,
+            internalCampaign: _internal,
+          ),
+          key: const ValueKey('speech_counter'),
+          style: TextStyle(
+            fontSize: 12,
+            color: _internal && _speechSoFar >= c.minSpeechSec
+                ? Theme.of(context).colorScheme.primary
+                : muted,
+          ),
         ),
         const SizedBox(height: 4),
         Text(
@@ -721,8 +926,13 @@ class _SessionScreenState extends State<SessionScreen> {
             textAlign: TextAlign.center, style: TextStyle(fontSize: 20)),
         const SizedBox(height: 8),
         Text(
-          'This session was not saved and does not count. Please check that '
-          'nothing is covering the microphone, then start a new session.',
+          _internal
+              ? 'This session does not count, but it has been kept for the '
+                  'recording study. Please check that nothing is covering the '
+                  'microphone, then start a new session.'
+              : 'This session was not saved and does not count. Please check '
+                  'that nothing is covering the microphone, then start a new '
+                  'session.',
           textAlign: TextAlign.center,
           style: TextStyle(
               fontSize: 13,
@@ -752,12 +962,8 @@ class _SessionScreenState extends State<SessionScreen> {
   }
 
   Widget _actions() {
-    final c = _config;
     final (label, onPressed) = switch (_stage) {
-      _Stage.intro => (
-          'Start',
-          (_loadingConfig || c == null || _busy) ? null : _begin,
-        ),
+      _Stage.intro => ('Start', (!_canStart || _busy) ? null : _begin),
       _Stage.partA => ('Measuring…', null),
       _Stage.partB => ("I've finished reading", _finishReading),
       _Stage.partCReady => ('Start talking', () => _startPart(TaskPart.c)),
@@ -765,7 +971,7 @@ class _SessionScreenState extends State<SessionScreen> {
           _partCEnough ? 'Finish' : 'Keep talking a little more',
           _partCEnough ? () => _finishSession() : null,
         ),
-      _Stage.analyzing => ('Saving…', null),
+      _Stage.analyzing || _Stage.selfReport => ('Saving…', null),
       _Stage.saved => ('Done', () => Navigator.of(context).pop(true)),
       _Stage.rejected => ('Close', () => Navigator.of(context).pop(false)),
     };

@@ -10,6 +10,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../config.dart';
 import 'auth_service.dart';
+import 'self_report_queue.dart';
 import 'storage_service.dart';
 
 /// Hàng đợi tải bản ghi lên máy chủ.
@@ -114,6 +115,8 @@ class UploadQueue extends ChangeNotifier {
         if (ok) {
           _jobs.remove(job);
           await _save();
+          // Tự báo cáo của phiên này đang chờ phiên lên server trước.
+          unawaited(SelfReportQueue.instance.flush());
         } else {
           job.attempts += 1;
           job.nextAttemptAt = DateTime.now().add(job.backoff);

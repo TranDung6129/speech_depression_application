@@ -9,7 +9,46 @@ import '../theme/app_theme.dart';
 import '../widgets/recording_visuals.dart';
 import 'history_screen.dart';
 import 'profile_screen.dart';
+import 'self_report_screen.dart';
 import 'session_screen.dart';
+
+/// Gộp phiên trên máy chủ với phiên chỉ có ở máy này, theo `session_id`.
+///
+/// Máy chủ là nguồn đầy đủ nhất (kể cả phiên thu trên máy cũ); phiên chưa
+/// tải lên thì chỉ có ở máy này. Chỉ phiên hằng ngày của máy cầm tay được
+/// tính ([countsInCalendar]): phiên có kiểm soát, máy phụ và phiên im lặng
+/// bản nội bộ gửi lên để nghiên cứu thì không.
+Map<String, (DateTime, List<String>)> mergeSessions(
+  List<Map<String, dynamic>>? server,
+  List<LocalSession> local,
+) {
+  final byId = <String, (DateTime, List<String>)>{};
+  for (final s in server ?? const <Map<String, dynamic>>[]) {
+    final flags = (s['quality_flags'] as List<dynamic>).cast<String>();
+    if (!countsInCalendar(
+      sessionKind: s['session_kind'] as String?,
+      deviceRole: s['device_role'] as String?,
+      qualityFlags: flags,
+    )) {
+      continue;
+    }
+    byId[s['session_id'] as String] = (
+      DateTime.parse('${s['timestamp_utc']}Z').toLocal(),
+      flags,
+    );
+  }
+  for (final s in local) {
+    if (!countsInCalendar(
+      sessionKind: s.sessionKind,
+      deviceRole: s.deviceRole,
+      qualityFlags: s.qualityFlags,
+    )) {
+      continue;
+    }
+    byId.putIfAbsent(s.id, () => (s.recordedAt, s.qualityFlags));
+  }
+  return byId;
+}
 
 class HomeShell extends StatefulWidget {
   const HomeShell({super.key});
@@ -20,6 +59,22 @@ class HomeShell extends StatefulWidget {
 
 class _HomeShellState extends State<HomeShell> {
   int _tab = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _resumeSelfReport());
+  }
+
+  /// App bị đóng giữa màn tự chấm: hỏi lại nếu phiên kết thúc chưa quá
+  /// 60 phút, quá thì bỏ, không hỏi bù (WP2 bản 4.1 mục 4).
+  Future<void> _resumeSelfReport() async {
+    final pending = await StorageService.instance.pendingSelfReport();
+    if (pending == null || !mounted) return;
+    await Navigator.of(context).push(MaterialPageRoute(
+      builder: (_) => SelfReportScreen(sessionId: pending.sessionId),
+    ));
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -137,18 +192,7 @@ class _HomeTabState extends State<_HomeTab> {
     final now = DateTime.now();
     final today = DateTime(now.year, now.month, now.day);
 
-    // Máy chủ là nguồn đầy đủ nhất (kể cả phiên thu trên máy cũ); phiên chưa
-    // tải lên thì chỉ có ở máy này. Gộp theo session_id.
-    final byId = <String, (DateTime, List<String>)>{};
-    for (final s in server ?? const <Map<String, dynamic>>[]) {
-      byId[s['session_id'] as String] = (
-        DateTime.parse('${s['timestamp_utc']}Z').toLocal(),
-        (s['quality_flags'] as List<dynamic>).cast<String>(),
-      );
-    }
-    for (final s in local) {
-      byId.putIfAbsent(s.id, () => (s.recordedAt, s.qualityFlags));
-    }
+    final byId = mergeSessions(server, local);
     final all = byId.values.toList()..sort((a, b) => b.$1.compareTo(a.$1));
     final days = all
         .map((s) => DateTime(s.$1.year, s.$1.month, s.$1.day))

@@ -79,7 +79,12 @@ class RecorderService {
 
     _startedAt = DateTime.now();
     _ampSub = _recorder.onAmplitudeChanged(levelInterval).listen((amp) {
-      _dbController.add(amp.current);
+      // Im lặng số tuyệt đối cho -Infinity: kẹp về sàn đo để nền nhiễu và
+      // chữ "Room noise" không thành vô cực.
+      final db = amp.current;
+      _dbController.add(db.isFinite && db > AudioMetrics.dbFloor
+          ? db
+          : AudioMetrics.dbFloor);
     });
   }
 

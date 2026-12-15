@@ -35,4 +35,19 @@ class AppConfig {
   static const Duration retryBaseDelay = Duration(seconds: 2);
 
   static bool get isConfigured => apiBaseUrl.isNotEmpty;
+
+  /// Bản build nội bộ cho đợt thu hai tuần (WP2 bản 4.1):
+  /// `--dart-define=INTERNAL_CAMPAIGN=true`. Tắt thì luồng bệnh nhân giữ
+  /// nguyên, trừ các mục đặc tả ghi rõ "mọi bản".
+  static const bool internalCampaign =
+      bool.fromEnvironment('INTERNAL_CAMPAIGN');
+
+  /// Ghi vào `build_flavor` trong metadata để server biết bản nào gửi.
+  static String buildFlavorFor(bool internal) =>
+      internal ? 'internal' : 'release';
+
+  /// Bản thường hiện màn tự chấm sau mọi phiên **khi PI đã duyệt câu chữ**
+  /// (WP2 bản 4.1 mục 4). Chưa duyệt thì để `false`; bản nội bộ không phụ
+  /// thuộc cờ này.
+  static const bool selfReportInRelease = false;
 }
