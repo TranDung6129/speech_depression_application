@@ -1,7 +1,10 @@
 import 'package:flutter/material.dart';
 
+import '../config.dart';
 import '../services/auth_service.dart';
+import '../services/device_context.dart';
 import '../services/reminder_service.dart';
+import '../services/self_report_queue.dart';
 import '../services/storage_service.dart';
 import '../services/upload_queue.dart';
 import '../theme/app_theme.dart';
@@ -19,6 +22,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
   int _reminderHour = 20;
   int _reminderMinute = 0;
   bool _reminderOn = true;
+  MicSource? _mic;
 
   @override
   void initState() {
@@ -29,11 +33,16 @@ class _ProfileScreenState extends State<ProfileScreen> {
   Future<void> _load() async {
     final (h, m) = await _storage.reminderTime();
     final on = await ReminderService.instance.isEnabled();
+    // Bản nội bộ: máy báo No thì không dùng cho đợt thu (bản 4.1 mục 5).
+    final mic = AppConfig.internalCampaign
+        ? await DeviceContext.instance.pickMicSource()
+        : null;
     if (!mounted) return;
     setState(() {
       _reminderHour = h;
       _reminderMinute = m;
       _reminderOn = on;
+      _mic = mic;
     });
   }
 
@@ -88,6 +97,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
     if (confirmed != true) return;
     await _storage.wipeAll();
     await UploadQueue.instance.clear();
+    await SelfReportQueue.instance.clear();
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(content: Text('All recordings have been deleted.')),
@@ -151,6 +161,10 @@ class _ProfileScreenState extends State<ProfileScreen> {
               onTap: _confirmWipe,
             ),
           ]),
+          if (AppConfig.internalCampaign) ...[
+            const SizedBox(height: 14),
+            _sectionCard([_recordingSourceRow()]),
+          ],
           SizedBox(height: 14),
           Padding(
             padding: EdgeInsets.only(left: 4, bottom: 8),
@@ -380,6 +394,45 @@ class _ProfileScreenState extends State<ProfileScreen> {
                 size: 16, color: Theme.of(context).colorScheme.onSurfaceVariant.withValues(alpha: 0.7)),
           ],
         ),
+      ),
+    );
+  }
+
+  /// Nguồn micro thực tế của máy, chỉ ở bản nội bộ.
+  Widget _recordingSourceRow() {
+    final mic = _mic;
+    final muted = Theme.of(context).colorScheme.onSurfaceVariant;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
+      child: Row(
+        children: [
+          Icon(Icons.mic_none_rounded, size: 18, color: muted),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('Recording source', style: TextStyle(fontSize: 13)),
+                Text(
+                  mic == null
+                      ? 'Checking…'
+                      : 'mic_source: ${mic.name}\n'
+                          'unprocessed_source: ${mic.unprocessed ? 'Yes' : 'No'}',
+                  style: TextStyle(
+                      fontSize: 11, color: muted.withValues(alpha: 0.8)),
+                ),
+              ],
+            ),
+          ),
+          if (mic != null)
+            Text(
+              mic.unprocessed ? 'Yes' : 'No',
+              style: TextStyle(
+                fontSize: 13,
+                color: mic.unprocessed ? AppColors.greenDeep : AppColors.riskHigh,
+              ),
+            ),
+        ],
       ),
     );
   }

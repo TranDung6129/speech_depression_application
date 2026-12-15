@@ -101,12 +101,16 @@ class AppTheme {
           fontWeight: FontWeight.w400,
           color: Color(0xFF3D3833),
         ),
+        // copyWith thay cả TextStyle, nên phải ghi lại màu: thiếu màu thì
+        // chữ mặc định ra trắng trên nền sáng.
         titleMedium: const TextStyle(
           fontSize: 16,
           height: 1.4,
           fontWeight: FontWeight.w500,
+          color: AppColors.textPrimary,
         ),
-        bodyMedium: const TextStyle(fontSize: 14, height: 1.5),
+        bodyMedium: const TextStyle(
+            fontSize: 14, height: 1.5, color: AppColors.textPrimary),
         bodySmall: const TextStyle(
           fontSize: 12,
           height: 1.4,
@@ -141,8 +145,10 @@ class AppTheme {
           fontSize: 16,
           height: 1.4,
           fontWeight: FontWeight.w500,
+          color: Color(0xFFE0E0E0),
         ),
-        bodyMedium: const TextStyle(fontSize: 14, height: 1.5),
+        bodyMedium: const TextStyle(
+            fontSize: 14, height: 1.5, color: Color(0xFFE0E0E0)),
         bodySmall: const TextStyle(
           fontSize: 12,
           height: 1.4,

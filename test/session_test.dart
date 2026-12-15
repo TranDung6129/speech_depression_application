@@ -121,6 +121,8 @@ void main() {
       metrics: session(),
       belowThreshold: false,
       qualityFlags: const [],
+      capture: CaptureContext.release,
+      internalCampaign: false,
     );
     const required = [
       'session_id', 'user_id', 'timestamp_utc', 'timezone', 'task_part',
